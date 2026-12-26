@@ -3,24 +3,49 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
     inputs:
+      repo_url:
+        description: "ZWRT 源码仓库地址"
+        required: true
+        default: "https://github.com/a520ass/ZWRT.git"
+      repo_branch:
+        description: "ZWRT 源码分支"
+        required: true
+        default: "zwrt-mod"
       config_file:
         description: "配置文件路径"
         required: true
         default: "configs/zx279128.config"
       enable_ccache:
-        description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
+        description: "启用 ccache 编译缓存加速"
         type: boolean
         default: true
       all_kmods:
         description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
         type: boolean
         default: false
-  # 如需每周自动同步 fxfall/ZWRT 最新代码并发布，取消下面两行注释：
+      download_cache:
+        description: "构建前先下载工具链缓存（dl / build_dir / staging_dir），命中则跳过工具链编译"
+        type: boolean
+        default: true
+      cache_release:
+        description: "下载缓存用的 Release 名称（留空按 分支 + 配置文件 自动生成）"
+        required: false
+        default: ""
+      force_upload_cache:
+        description: "即使本次命中了工具链缓存，也强制重新打包上传覆盖缓存 Release"
+        type: boolean
+        default: false
+  # 如需每周自动同步最新代码并发布，取消下面两行注释：
   # schedule:
   #   - cron: "0 20 * * 0"
 
 permissions:
   contents: write
+
+env:
+  REPO_URL: ${{ inputs.repo_url }}
+  REPO_BRANCH: ${{ inputs.repo_branch }}
+  TZ: Asia/Shanghai
 
 jobs:
   build:
@@ -32,6 +57,7 @@ jobs:
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
       # 限制 ccache 容量上限，避免超出 GitHub 仓库免费 10 GB 缓存总额
       CCACHE_MAXSIZE: 4G
+      DOWNLOAD_CACHE: ${{ inputs.download_cache }}
 
     steps:
       - name: Checkout config repo
@@ -59,24 +85,77 @@ jobs:
       - name: Clone ZWRT
         id: zwrt
         run: |
-          git clone --depth=1 -b zwrt-mod https://github.com/a520ass/ZWRT.git zwrt
+          git clone --depth=1 -b "${REPO_BRANCH}" "${REPO_URL}" zwrt
+          # tools 的 .prepared 标记文件名里带源码文件的修改时间，固定时间后缓存的工具链才能被识别
+          find zwrt/tools zwrt/toolchain -exec touch -h -d @1600000000 {} +
           SHA=$(git -C zwrt rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
-      - name: Restore ccache & dl cache
+      # dl 已改由 Release 工具链缓存提供，这里只保留 ccache 缓存，避免重复存两份 dl
+      - name: Restore ccache cache
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
         uses: actions/cache@v4
         with:
-          path: |
-            zwrt/.ccache
-            zwrt/dl
+          path: zwrt/.ccache
           key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
             zwrt-ccache-${{ hashFiles('configs/**') }}-
             zwrt-ccache-
+
+      - name: 生成缓存 Release 名称
+        id: cache-release
+        run: |
+          BRANCH="${REPO_BRANCH:-zwrt-mod}"
+          CONFIG="${{ inputs.config_file }}"
+          # 分支名和路径可能含 / 等字符，清洗成合法 tag 片段
+          safe_branch=$(echo "$BRANCH" | sed 's#[^A-Za-z0-9._-]#-#g')
+          safe_config=$(echo "$CONFIG" | sed 's#[^A-Za-z0-9._-]#-#g')
+          manual="${{ inputs.cache_release }}"
+          auto_release="zwrt-cache-${safe_branch}-${safe_config}"
+          if [ -n "$manual" ]; then
+            release="$manual"
+          else
+            release="$auto_release"
+          fi
+          # 下载可用手动指定的 release；上传始终用自动生成的名称
+          echo "AUTO_CACHE_RELEASE=$auto_release" >> "$GITHUB_ENV"
+          echo "CACHE_RELEASE=$release" >> "$GITHUB_ENV"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "Cache release (download): $release | (upload): $auto_release"
+
+      - name: 下载 dl 源码包缓存
+        if: env.DOWNLOAD_CACHE == 'true' && !cancelled()
+        working-directory: zwrt
+        run: |
+          # 优先下载完整包；不存在则按顺序下载分片后合并
+          fetch_tar() {
+            name="$1"
+            url="https://github.com/${{ github.repository }}/releases/download/${CACHE_RELEASE}/${name}.tar.gz"
+            if wget -q "$url" && gzip -t "${name}.tar.gz" 2>/dev/null; then
+              return 0
+            fi
+            rm -f "${name}.tar.gz.part_"* 2>/dev/null || true
+            i=0
+            while wget -q "${url}.part_$(printf '%02d' "$i")"; do
+              i=$((i+1))
+            done
+            rm -f "${name}.tar.gz.part_$(printf '%02d' "$i")" 2>/dev/null || true
+            [ "$i" -gt 0 ] || return 1
+            cat "${name}.tar.gz.part_"* > "${name}.tar.gz"
+            rm -f "${name}.tar.gz.part_"*
+            gzip -t "${name}.tar.gz" 2>/dev/null || return 1
+            return 0
+          }
+          if fetch_tar dl; then
+            tar -xzf dl.tar.gz
+            rm -f dl.tar.gz
+          else
+            echo "dl 缓存不存在或不完整，编译时将自动下载源码"
+            rm -f dl.tar.gz dl.tar.gz.part_*
+          fi
 
       - name: Add custom feeds / plugins (optional)
         working-directory: zwrt
@@ -97,7 +176,7 @@ jobs:
 
       - name: Apply .config
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/zx279128.config' }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
@@ -116,6 +195,108 @@ jobs:
         run: |
           make download -j$(nproc)
           find dl -size -1024c -exec rm -f {} \;
+
+      - name: 下载构建缓存（build_dir / staging_dir）
+        id: cache-zwrt-restore
+        if: env.DOWNLOAD_CACHE == 'true' && !cancelled()
+        working-directory: zwrt
+        run: |
+          # 优先下载完整包；不存在则按顺序下载分片后合并
+          fetch_tar() {
+            name="$1"
+            url="https://github.com/${{ github.repository }}/releases/download/${CACHE_RELEASE}/${name}.tar.gz"
+            if wget -q "$url" && gzip -t "${name}.tar.gz" 2>/dev/null; then
+              return 0
+            fi
+            rm -f "${name}.tar.gz.part_"* 2>/dev/null || true
+            i=0
+            while wget -q "${url}.part_$(printf '%02d' "$i")"; do
+              i=$((i+1))
+            done
+            rm -f "${name}.tar.gz.part_$(printf '%02d' "$i")" 2>/dev/null || true
+            [ "$i" -gt 0 ] || return 1
+            cat "${name}.tar.gz.part_"* > "${name}.tar.gz"
+            rm -f "${name}.tar.gz.part_"*
+            gzip -t "${name}.tar.gz" 2>/dev/null || return 1
+            return 0
+          }
+          if fetch_tar build_dir && fetch_tar staging_dir; then
+            tar -xzf build_dir.tar.gz
+            tar -xzf staging_dir.tar.gz
+            rm -f build_dir.tar.gz staging_dir.tar.gz
+            # 恢复的文件统一刷新为当前时间，避免比本次新生成的 .config 等文件旧而触发重新编译
+            find staging_dir/host staging_dir/toolchain-* build_dir/host build_dir/toolchain-* -exec touch -h -d "@$(date +%s)" {} + 2>/dev/null || true
+            # tools 的 .prepared 标记文件名里带源码文件的修改时间，固定时间后缓存的工具链才能被识别
+            find tools toolchain -exec touch -h -d @1600000000 {} +
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "构建缓存不存在或不完整，将从零编译工具链"
+            rm -f build_dir.tar.gz staging_dir.tar.gz build_dir.tar.gz.part_* staging_dir.tar.gz.part_*
+          fi
+
+      - name: 编译工具链（缓存未命中时）
+        id: compile-toolchain
+        if: steps.cache-zwrt-restore.outputs.status != 'success' && !cancelled()
+        working-directory: zwrt
+        run: |
+          echo "$(nproc) thread compile toolchain"
+          make -j$(nproc) tools/install toolchain/install || make -j1 V=s tools/install toolchain/install
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: 打包构建缓存
+        id: cache-targz
+        if: (steps.compile-toolchain.outputs.status == 'success' || (inputs.force_upload_cache && steps.cache-zwrt-restore.outputs.status == 'success')) && !cancelled()
+        working-directory: zwrt
+        run: |
+          rm -rf buildcache
+          mkdir -p buildcache
+          for name in dl feeds build_dir staging_dir; do
+            tar -czf "buildcache/${name}.tar.gz" "$name"
+          done
+          # GitHub Release 单文件上限 2GB，超过 1900MiB 自动分片
+          max=$((1900 * 1024 * 1024))
+          cd buildcache
+          for f in *.tar.gz; do
+            size=$(stat -c %s "$f")
+            if [ "$size" -gt "$max" ]; then
+              echo "分片: $f ($size bytes)"
+              split -b 1900M -d -a 2 "$f" "${f}.part_"
+              rm -f "$f"
+            fi
+          done
+          ls -lh
+          cd ..
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: 上传构建缓存到 Release
+        if: steps.cache-targz.outputs.status == 'success' && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${AUTO_CACHE_RELEASE}"
+          title="ZWRT build cache: ${tag}"
+          notes="Cache for repo ${REPO_URL}, branch ${REPO_BRANCH}, config ${{ inputs.config_file }}, commit ${GITHUB_SHA}"
+          # 清理旧分片资产，避免缓存变小后残留
+          gh api "repos/${{ github.repository }}/releases/tags/$tag" --jq '.assets[].name' 2>/dev/null \
+            | grep '\.tar\.gz\.part_' \
+            | while read -r asset; do
+                gh release delete-asset "$tag" "$asset" -y || true
+              done || true
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag 已存在，覆盖上传缓存资产"
+            gh release edit "$tag" --prerelease || true
+            gh release upload "$tag" zwrt/buildcache/* --clobber
+          else
+            gh api "repos/${{ github.repository }}/git/refs" \
+              --method POST \
+              --field ref="refs/tags/$tag" \
+              --field sha="$GITHUB_SHA" || true
+            gh release create "$tag" \
+              --title "$title" \
+              --notes "$notes" \
+              --prerelease \
+              zwrt/buildcache/*
+          fi
 
       - name: Build firmware
         working-directory: zwrt
@@ -148,6 +329,7 @@ jobs:
           tag_name: ${{ steps.zwrt.outputs.tag }}
           name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
           body: |
-            - Source: `a520ass/ZWRT` (`${{ steps.zwrt.outputs.sha }}`)
-            - Config: `${{ inputs.config_file || 'configs/my.config' }}`
+            - Source: `${{ inputs.repo_url }}`（分支 `${{ inputs.repo_branch }}`，commit `${{ steps.zwrt.outputs.sha }}`）
+            - Config: `${{ inputs.config_file }}`
+            - Toolchain cache: `${{ steps.cache-release.outputs.release }}`
           files: release/*
